@@ -143,6 +143,50 @@ pub fn compute_left_right_vec<F: Field>(
                                                                         // Matrix has padded columns but we only use the first 2^σ columns
         }
     }
+    (left_vec, right_vec)
+}
 
+/// Computes L and R vectors for UNIVARIATE evaluation.
+/// 
+/// For a univariate polynomial P(X) viewed as a (2^nu x 2^sigma) matrix M,
+/// and an evaluation point z, we want:
+/// P(z) = L^T * M * R
+/// 
+/// L contains powers of z^(2^sigma)
+/// R contains powers of z
+pub fn compute_left_right_vec_univariate<F: Field>(
+    z: &F,        // The single evaluation point
+    _sigma: usize, // log2(columns)
+    nu: usize,    // log2(rows)
+) -> (Vec<F>, Vec<F>) {
+    let num_cols = 1 << nu;
+    let num_rows = 1 << nu;
+
+    // 1. Compute Right Vector: Powers of z [1, z, z^2, ...]
+    let mut right_vec = vec![F::zero(); num_cols];
+    if num_cols > 0 {
+        right_vec[0] = F::one();
+        for i in 1..num_cols {
+            right_vec[i] = right_vec[i - 1].mul(z);
+        }
+    }
+
+    // 2. Compute Left Vector: Powers of z^(2^sigma)
+    let mut left_vec = vec![F::zero(); num_rows];
+    
+    // Calculate the multiplier for the rows: z_row = z^(2^sigma)
+    // We can just take the last element of right_vec (z^(2^sigma - 1)) and multiply by z one more time
+    let z_row = if num_cols > 0 {
+        right_vec[num_cols - 1].mul(z)
+    } else {
+        F::one() // Should not happen in standard parameters
+    };
+
+    if num_rows > 0 {
+        left_vec[0] = F::one();
+        for i in 1..num_rows {
+            left_vec[i] = left_vec[i - 1].mul(&z_row);
+        }
+    }
     (left_vec, right_vec)
 }

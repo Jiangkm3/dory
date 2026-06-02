@@ -1,11 +1,7 @@
 //! Utilities related to the VMV commitment strategy for multilinear polynomials
 //! Defines VMV states for both provers, verifiers
 use crate::{
-    arithmetic::{Field, Group, Pairing},
-    poly::{compute_left_right_vec, Polynomial},
-    setup::ProverSetup,
-    state::DoryProverState,
-    MultiScalarMul,
+    MultiScalarMul, arithmetic::{Field, Group, Pairing}, compute_left_right_vec_univariate, poly::{Polynomial, compute_left_right_vec}, setup::ProverSetup, state::DoryProverState
 };
 
 /// Prover structure for computing commitment by VMV
@@ -104,6 +100,33 @@ where
     E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
 {
     let (l_vec, r_vec) = compute_left_right_vec(b_point, sigma, nu);
+    let v_vec = polynomial.vector_matrix_product(&l_vec, sigma, nu);
+
+    VMVProverState {
+        v_vec,
+        t_vec_prime: row_commitments,
+        l_vec,
+        r_vec,
+        nu,
+    }
+}
+
+/// Build the prover state for the VMV protocol for univariate evaluation
+#[tracing::instrument(skip_all)]
+pub fn build_vmv_prover_state_univariate<E, P>(
+    polynomial: &P,                       // Multilinear polynomial coefficients
+    z: &<E::G1 as Group>::Scalar, // Evaluation point ( $v \in \mathbb{R}^d) for d variables
+    row_commitments: Vec<E::G1>,
+    sigma: usize,
+    nu: usize,
+) -> VMVProverState<E>
+where
+    E: Pairing,
+    P: Polynomial<<E::G1 as Group>::Scalar, E::G1> + ?Sized + Sync,
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+{
+    let (l_vec, r_vec) = compute_left_right_vec_univariate(z, sigma, nu);
     let v_vec = polynomial.vector_matrix_product(&l_vec, sigma, nu);
 
     VMVProverState {

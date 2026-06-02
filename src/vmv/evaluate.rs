@@ -2,21 +2,9 @@
 //! Primarily makes use of the `eval_vmv_re` protocol
 
 use crate::{
-    arithmetic::{Field, Group, MultiScalarMul, Pairing},
-    builder::{DoryProofBuilder, DoryVerifyBuilder, VerificationBuilder},
-    error::DoryError,
-    inner_product::inner_product_verify,
-    inner_product_prove,
-    messages::VMVMessage,
-    poly::{compute_left_right_vec, Polynomial},
-    setup::{ProverSetup, VerifierSetup},
-    state::{DoryProverState, DoryVerifierState},
-    transcript::Transcript,
-    vmv::{
-        build_vmv_prover_state, commit_to_rows, compute_nu, vmv_state_to_dory_prover_state,
-        VMVVerifierState,
-    },
-    ProofBuilder,
+    ProofBuilder, arithmetic::{Field, Group, MultiScalarMul, Pairing}, build_vmv_prover_state_univariate, builder::{DoryProofBuilder, DoryVerifyBuilder, VerificationBuilder}, compute_left_right_vec_univariate, error::DoryError, inner_product::inner_product_verify, inner_product_prove, messages::VMVMessage, poly::{Polynomial, compute_left_right_vec}, setup::{ProverSetup, VerifierSetup}, state::{DoryProverState, DoryVerifierState}, transcript::Transcript, vmv::{
+        VMVVerifierState, build_vmv_prover_state, commit_to_rows, compute_nu, vmv_state_to_dory_prover_state
+    }
 };
 
 #[cfg(feature = "recursion")]
@@ -204,6 +192,92 @@ where
     builder
 }
 
+/// Create a new Dory evaluation proof for univariate evaluation
+pub fn create_evaluation_proof_univariate<
+    E: Pairing,
+    T: Transcript<Scalar = <E::G1 as Group>::Scalar>,
+    M1: MultiScalarMul<E::G1>,
+    M2: MultiScalarMul<E::G2>,
+    P: Polynomial<<E::G1 as Group>::Scalar, E::G1> + ?Sized + Sync,
+>(
+    initial_transcript: T, // DoryProofBuilder takes ownership of the transcript
+    polynomial: &P,
+    row_commitments: Option<Vec<E::G1>>,
+    point: &<E::G1 as Group>::Scalar,
+    point_len: usize,
+    sigma: usize,
+    prover_setup: &ProverSetup<E>,
+) -> DoryProofBuilder<E::G1, E::G2, E::GT, <E::G1 as Group>::Scalar, T>
+where
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+    E::GT: Group<Scalar = <E::G1 as Group>::Scalar>,
+    <E::G1 as Group>::Scalar: Field,
+{
+    // 1. Compute parameters
+    let nu = compute_nu(point_len, sigma);
+    tracing::debug!("nu length: {:?}", nu);
+
+    // 2. Compute row commits (T` in the paper?)
+    let t_vec_prime = row_commitments
+        .unwrap_or_else(|| commit_to_rows::<E, M1, P>(polynomial, sigma, nu, prover_setup));
+
+    // 3. Build VMV prover state
+    let vmv_state = build_vmv_prover_state_univariate::<E, P>(polynomial, point, t_vec_prime, sigma, nu);
+
+    // 4. Convert VMV state to DoryProverState
+    let (v_vec, prover_state) = vmv_state_to_dory_prover_state(vmv_state, prover_setup);
+
+    // 5. Initialize the DoryProofBuilder
+    #[cfg(feature = "recursion")]
+    let proof_builder = DoryProofBuilder::new(initial_transcript, prover_setup);
+    #[cfg(not(feature = "recursion"))]
+    let proof_builder = DoryProofBuilder::new(initial_transcript);
+
+    // 6. Initial commitments
+    let (final_proof_builder, proof_state, _initial_d1) =
+        eval_vmv_re_prove::<E, T, M1, M2>(proof_builder, prover_state, v_vec.clone(), prover_setup);
+
+    // Prepare values for recursion before they're moved
+    #[cfg(feature = "recursion")]
+    let (initial_e1, initial_e2) = {
+        // Get initial e1 from the VMV message (already in builder)
+        let initial_e1 = final_proof_builder.vmv_message.as_ref().unwrap().e1.clone();
+
+        // Compute y = <v_vec, r_vec> which is the polynomial evaluation
+        // This is what the verifier has as vmv_state.y
+        // Note: s1 = r_vec, s2 = l_vec (see vmv_state_to_dory_prover_state)
+        let y = v_vec
+            .iter()
+            .zip(proof_state.s1.iter()) // s1 contains r_vec after conversion
+            .fold(<E::G1 as Group>::Scalar::zero(), |acc, (v, r)| {
+                acc.add(&v.mul(r))
+            });
+
+        // Initial e2 = g_fin.scale(&y) (computed on verifier side)
+        let initial_e2 = prover_setup.g_fin().scale(&y);
+
+        (initial_e1, initial_e2)
+    };
+
+    // prove!
+    let builder = inner_product_prove::<_, _, _, _, _, _, _, M1, M2>(
+        final_proof_builder,
+        proof_state,
+        prover_setup,
+        nu,
+    );
+
+    // Finalize for recursion if feature is enabled
+    #[cfg(feature = "recursion")]
+    let builder =
+        builder.finalize_for_recursion(prover_setup, nu, _initial_d1, initial_e1, initial_e2);
+    #[cfg(not(feature = "recursion"))]
+    let builder = builder;
+
+    builder
+}
+
 // VERIFIER ANALOGUE:
 
 /// Build the prover state for the VMV protocol
@@ -221,6 +295,31 @@ where
 {
     // @TODO(markosg04) was tensor before
     let (l_tensor, r_tensor) = compute_left_right_vec(b_point, sigma, nu);
+
+    VMVVerifierState {
+        y,
+        t,
+        l_tensor,
+        r_tensor,
+        nu,
+    }
+}
+
+/// Build the prover state for the VMV protocol for univariate evaluation
+fn build_vmv_verifier_state_univariate<E: Pairing>(
+    y: <E::G1 as Group>::Scalar,
+    z: &<E::G1 as Group>::Scalar,
+    t: E::GT,
+    sigma: usize,
+    nu: usize,
+) -> VMVVerifierState<E>
+where
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+    <E::G1 as Group>::Scalar: Copy,
+{
+    // @TODO(markosg04) was tensor before
+    let (l_tensor, r_tensor) = compute_left_right_vec_univariate(z, sigma, nu);
 
     VMVVerifierState {
         y,
@@ -340,6 +439,59 @@ where
 
     // 4. Build VMV verifier state
     let vmv_state = build_vmv_verifier_state::<E>(product, b_points, a_commit, sigma, nu);
+
+    // 5. Create verifier builder from proof
+    let verify_builder = DoryVerifyBuilder::new_from_proof(proof, transcript);
+
+    // 6. Eval VMV re verifier side
+    let (verify_builder, verifier_state) =
+        eval_vmv_re_verify::<E, T, M1>(verify_builder, vmv_state, verifier_setup);
+
+    // 7. Dory inner product verify
+    inner_product_verify(verify_builder, verifier_state, verifier_setup, nu)
+        .map_err(|_| DoryError::InvalidProof)
+}
+
+/// Verify a dory evaluation proof for univariate evaluation
+pub fn verify_evaluation_proof_univariate<
+    E: Pairing,
+    T: Transcript<Scalar = <E::G1 as Group>::Scalar>,
+    M1: MultiScalarMul<E::G1>,
+    M2: MultiScalarMul<E::G2>,
+    MGT: MultiScalarMul<E::GT>,
+>(
+    proof: DoryProofBuilder<E::G1, E::G2, E::GT, <E::G1 as Group>::Scalar, T>,
+    commitment_batch: &[E::GT],
+    batching_factors: &[<E::G1 as Group>::Scalar],
+    evaluations: &[<E::G1 as Group>::Scalar],
+    z: &<E::G1 as Group>::Scalar,
+    z_len: usize,
+    sigma: usize,
+    verifier_setup: &VerifierSetup<E>,
+    transcript: T,
+) -> Result<(), DoryError>
+where
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+    E::GT: Group<Scalar = <E::G1 as Group>::Scalar>,
+    <E::G1 as Group>::Scalar: Field,
+{
+    // 1. Compute the MSM of commits and the factors
+    let a_commit = MGT::msm(commitment_batch, batching_factors);
+
+    // 2. Compute the product of evaluations and batching factors (batching factors should be 1)
+    let product: <E::G1 as Group>::Scalar = evaluations
+        .iter()
+        .zip(batching_factors)
+        .fold(<E::G1 as Group>::Scalar::zero(), |acc, (&e, &f)| {
+            acc.add(&e.mul(&f))
+        });
+
+    // 3. Compute nu
+    let nu = compute_nu(z_len, sigma);
+
+    // 4. Build VMV verifier state
+    let vmv_state = build_vmv_verifier_state_univariate::<E>(product, z, a_commit, sigma, nu);
 
     // 5. Create verifier builder from proof
     let verify_builder = DoryVerifyBuilder::new_from_proof(proof, transcript);

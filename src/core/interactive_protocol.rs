@@ -45,7 +45,6 @@ where
 
         // n/2
         let n2 = 1usize << (self.nu - 1);
-
         let (v1_l, v1_r) = self.v1.split_at(n2);
         let (v2_l, v2_r) = self.v2.split_at(n2);
 

@@ -259,6 +259,40 @@ where
     )
 }
 
+/// Same as `evaluate`, but for univariate evaluation
+pub fn evaluate_univariate<
+    E: Pairing,
+    T: Transcript<Scalar = <E::G1 as Group>::Scalar>,
+    M1: MultiScalarMul<E::G1>,
+    M2: MultiScalarMul<E::G2>,
+    P: Polynomial<<E::G1 as Group>::Scalar, E::G1> + ?Sized + Sync,
+>(
+    polynomial: &P,
+    row_commitments: Option<Vec<E::G1>>,
+    point: &<E::G1 as Group>::Scalar,
+    point_len: usize,
+    sigma: usize,
+    prover_setup: &ProverSetup<E>,
+    transcript: T,
+) -> DoryProofBuilder<E::G1, E::G2, E::GT, <E::G1 as Group>::Scalar, T>
+where
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+    E::GT: Group<Scalar = <E::G1 as Group>::Scalar>,
+    <E::G1 as Group>::Scalar: Field + Clone,
+{
+    // Create the evaluation proof
+    create_evaluation_proof_univariate::<E, T, M1, M2, P>(
+        transcript,
+        polynomial,
+        row_commitments,
+        point,
+        point_len,
+        sigma,
+        prover_setup,
+    )
+}
+
 /// Verify an evaluation proof
 ///
 /// This function verifies that a polynomial committed to by `commitment`
@@ -334,6 +368,75 @@ where
             &batching_factors,
             &evaluations,
             point,
+            sigma,
+            verifier_setup,
+            transcript,
+        )
+    }
+}
+
+/// Same as `verify`, but for univariate evaluation
+pub fn verify_univariate<
+    E: Pairing,
+    T: Transcript<Scalar = <E::G1 as Group>::Scalar>,
+    M1: MultiScalarMul<E::G1>,
+    M2: MultiScalarMul<E::G2>,
+    MGT: MultiScalarMul<E::GT>,
+>(
+    commitment: E::GT,
+    evaluation: <E::G1 as Group>::Scalar,
+    point: &<E::G1 as Group>::Scalar,
+    point_len: usize,
+    proof: DoryProofBuilder<E::G1, E::G2, E::GT, <E::G1 as Group>::Scalar, T>,
+    sigma: usize,
+    verifier_setup: &VerifierSetup<E>,
+    transcript: T,
+) -> Result<(), DoryError>
+where
+    E::G1: Group,
+    E::G2: Group<Scalar = <E::G1 as Group>::Scalar>,
+    E::GT: Group<Scalar = <E::G1 as Group>::Scalar>,
+    <E::G1 as Group>::Scalar: Field,
+{
+    // Prepare verification data
+    let commitment_batch = vec![commitment];
+    let batching_factors = vec![<E::G1 as Group>::Scalar::one()];
+    let evaluations = vec![evaluation];
+
+    // When recursion feature is enabled, use recursion-aware verification
+    #[cfg(feature = "recursion")]
+    {
+        // Extract the GT offload results from the proof if available
+        let recursion_ops = proof
+            .gt_offload_results
+            .as_ref()
+            .filter(|results| !results.is_empty())
+            .cloned();
+
+        // Use the recursion-aware verification
+        return verify_evaluation_proof_with_recursion::<E, T, M1, M2, MGT>(
+            proof,
+            &commitment_batch,
+            &batching_factors,
+            &evaluations,
+            point,
+            sigma,
+            verifier_setup,
+            transcript,
+            recursion_ops,
+        );
+    }
+
+    // When recursion feature is disabled, use regular verification
+    #[cfg(not(feature = "recursion"))]
+    {
+        verify_evaluation_proof_univariate::<E, T, M1, M2, MGT>(
+            proof,
+            &commitment_batch,
+            &batching_factors,
+            &evaluations,
+            point,
+            point_len,
             sigma,
             verifier_setup,
             transcript,
